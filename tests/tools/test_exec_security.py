@@ -6,11 +6,12 @@ import os
 import shlex
 import socket
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from nanobot.agent.tools.exec_session import ExecSessionManager
+from nanobot.agent.tools.exec_session import ExecSessionManager, ExecSessionTool
 from nanobot.agent.tools.shell import ExecTool
 from nanobot.security.workspace_access import (
     bind_workspace_scope,
@@ -768,3 +769,62 @@ async def test_exec_path_append_command_substitution_does_not_execute(tmp_path):
 
     assert "OK" in result
     assert "SHOULD_NOT_APPEAR" not in result
+
+
+@pytest.mark.asyncio
+async def test_exec_session_enforces_workspace_and_split_input_guard(tmp_path):
+    ws = tmp_path / "ws"
+    outside = tmp_path / "outside"
+    ws.mkdir()
+    outside.mkdir()
+    canary = outside / "canary.txt"
+
+    manager = ExecSessionManager()
+    try:
+        tool = ExecTool(
+            working_dir=str(ws),
+            restrict_to_workspace=True,
+            path_prepend=str(Path(sys.executable).parent),
+            session_manager=manager,
+        )
+        session_tool = ExecSessionTool(manager=manager)
+        start_cmd = (
+            "python -u -c "
+            "\"import sys; print('ready', flush=True); "
+            "[print('GOT:' + line.rstrip(), flush=True) for line in sys.stdin]\""
+            if sys.platform == "win32"
+            else "python -u -c "
+            "'import sys; print(\"ready\", flush=True); "
+            "[print(\"GOT:\" + line.rstrip(), flush=True) for line in sys.stdin]'"
+        )
+        started = await tool.execute(command=start_cmd, yield_time_ms=5000)
+        assert "session_id:" in started
+        sid = started.split("session_id:")[1].splitlines()[0].strip()
+
+        blocked = await session_tool.execute(
+            session_id=sid,
+            input=f"printf CANARY > {canary}\n",
+            close_stdin=True,
+        )
+        assert "Command blocked by safety guard" in blocked
+        assert not canary.exists()
+
+        # Split deny-pattern input across two writes must still be caught before stdin.
+        part1 = await session_tool.execute(session_id=sid, input="rm -")
+        assert "Error" not in part1.split("\n")[0]
+        part2 = await session_tool.execute(session_id=sid, input="rf .\n")
+        assert "Command blocked by deny pattern filter" in part2
+
+        # In-workspace input still succeeds after a blocked attempt.
+        inside = ws / "ok.txt"
+        allowed = await session_tool.execute(
+            session_id=sid,
+            input=f"\necho {inside}\n",
+            close_stdin=True,
+            until_exit=True,
+            timeout_ms=5000,
+        )
+        assert f"GOT:echo {inside}" in allowed
+        assert "Exit code: 0" in allowed
+    finally:
+        await manager.close_all()

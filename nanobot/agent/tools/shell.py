@@ -9,7 +9,7 @@ import sys
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from urllib.parse import unquote
 
 from loguru import logger
@@ -60,6 +60,7 @@ class _PreparedCommand:
     timeout: int | None
     shell_program: str | None
     login: bool
+    input_guard: Callable[[str], str | None] | None = None
 
 
 def _exec_parameters(config: ExecToolConfig) -> dict[str, Any]:
@@ -313,6 +314,7 @@ class ExecTool(Tool):
                 idle_timeout=self._exec_config.idle_timeout,
                 idle_action=self._exec_config.idle_action,
                 owner_session_key=current_request_session_key(),
+                input_guard=prepared.input_guard,
                 max_output_chars=clamp_session_int(
                     max_output_chars,
                     DEFAULT_MAX_OUTPUT_CHARS,
@@ -380,12 +382,23 @@ class ExecTool(Tool):
                     + _WORKSPACE_BOUNDARY_NOTE
                 )
 
+        input_guard: Callable[[str], str | None] | None = None
         if access.restrict_to_workspace or self.deny_patterns or self.allow_patterns:
-            guard_error = self._guard_command(
-                shlex.join(command) if isinstance(command, list) else command,
-                cwd,
-                restrict_to_workspace=access.restrict_to_workspace,
-                workspace_root=workspace_root,
+            guard_cwd = cwd
+            guard_restrict = access.restrict_to_workspace
+            guard_root = workspace_root
+
+            def _guard_input(chars: str) -> str | None:
+                return self._guard_command(
+                    chars,
+                    guard_cwd,
+                    restrict_to_workspace=guard_restrict,
+                    workspace_root=guard_root,
+                )
+
+            input_guard = _guard_input
+            guard_error = input_guard(
+                shlex.join(command) if isinstance(command, list) else command
             )
             if guard_error:
                 return guard_error
@@ -452,6 +465,7 @@ class ExecTool(Tool):
             timeout=effective_timeout,
             shell_program=shell_program,
             login=False if login is None else login,
+            input_guard=input_guard,
         )
 
     def _compose_path(self, current_path: str) -> str:

@@ -8,7 +8,7 @@ import uuid
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from loguru import logger
 
@@ -151,6 +151,7 @@ class _ExecSession:
         idle_timeout: int = 300,
         idle_action: Literal["report", "terminate"] = "report",
         started_at: float | None = None,
+        input_guard: Callable[[str], str | None] | None = None,
     ) -> None:
         self.session_id = session_id
         self._process_tree = process_tree
@@ -172,6 +173,8 @@ class _ExecSession:
         self._state_changed = asyncio.Event()
         self._output_incomplete = False
         self._execution_error: str | None = None
+        self._input_guard = input_guard
+        self._pending_input = ""
         self._stdout = _BoundedOutputBuffer(MAX_OUTPUT_CHARS)
         self._stderr = _BoundedOutputBuffer(MAX_OUTPUT_CHARS)
         self._kill_task: asyncio.Task[None] | None = None
@@ -303,6 +306,20 @@ class _ExecSession:
             self._output_incomplete = True
             self._execution_error = str(exc)
             await self._begin_stop("execution_error")
+
+    def check_input(self, chars: str) -> str | None:
+        if self._input_guard is None or not chars:
+            return None
+        candidate = self._pending_input + chars
+        guard_error = self._input_guard(candidate)
+        if guard_error:
+            return guard_error
+        last_nl = max(candidate.rfind("\n"), candidate.rfind("\r"))
+        if last_nl >= 0:
+            self._pending_input = candidate[last_nl + 1 :][-4096:]
+        else:
+            self._pending_input = candidate[-4096:]
+        return None
 
     async def write(self, chars: str) -> str | None:
         if self.process.returncode is not None:
@@ -447,6 +464,7 @@ class ExecSessionManager:
         idle_action: Literal["report", "terminate"] = "report",
         stdin: int = asyncio.subprocess.PIPE,
         until_exit: bool = False,
+        input_guard: Callable[[str], str | None] | None = None,
     ) -> tuple[str, _SessionPoll]:
         if self._closed:
             raise RuntimeError("exec session manager is closed")
@@ -456,7 +474,7 @@ class ExecSessionManager:
             session_id=session_id, command=command, cwd=cwd, env=env,
             timeout=timeout, shell_program=shell_program, login=login,
             owner_session_key=owner_session_key, idle_timeout=idle_timeout,
-            idle_action=idle_action, stdin=stdin,
+            idle_action=idle_action, stdin=stdin, input_guard=input_guard,
         ))
         self._starting[launch] = owner_session_key
         launch.add_done_callback(self._launch_done)
@@ -522,6 +540,7 @@ class ExecSessionManager:
         env: dict[str, str], timeout: int | None, shell_program: str | None,
         login: bool, owner_session_key: str | None, idle_timeout: int,
         idle_action: Literal["report", "terminate"], stdin: int,
+        input_guard: Callable[[str], str | None] | None = None,
     ) -> _ExecSession:
         await self._slots.acquire()
         try:
@@ -534,7 +553,7 @@ class ExecSessionManager:
                 command=shlex.join(command) if isinstance(command, list) else command,
                 cwd=cwd, timeout=timeout, owner_session_key=owner_session_key,
                 idle_timeout=idle_timeout, idle_action=idle_action,
-                started_at=started_at,
+                started_at=started_at, input_guard=input_guard,
             )
         except BaseException:
             self._slots.release()
@@ -572,6 +591,9 @@ class ExecSessionManager:
             raise KeyError(session_id)
 
         if chars:
+            guard_error = session.check_input(chars)
+            if guard_error:
+                raise PermissionError(guard_error)
             error = await session.write(chars)
             if error:
                 raise RuntimeError(error)
@@ -856,6 +878,8 @@ class ExecSessionTool(Tool):
             )
         except KeyError:
             return ToolResult.error(f"Error: exec session not found: {session_id!r}")
+        except PermissionError as exc:
+            return ToolResult.error(str(exc))
         except Exception as exc:
             return ToolResult.error(f"Error managing exec session: {exc}")
 
